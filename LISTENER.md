@@ -21,7 +21,7 @@ Sending is in [SENDING.md](./SENDING.md). Reading the bytes of a message is in
 - [Configuration](#configuration) — `NewListenerConfig`, `SetConfig`, and the limits
 - [Hooks](#hooks) — which frame goes to which hook, and what the RFC asks of you
 - [Errors](#errors) — four groups, and which of them need a close frame · [1. a frame broke a rule](#1-a-frame-broke-a-rule) · [2. the connection failed](#2-the-connection-failed) · [3. you used the Listener wrong](#3-you-used-the-listener-wrong) · [4. something else](#4-something-else) · [putting it together](#putting-it-together)
-- [Pausing and resuming](#pausing-and-resuming) — ending a run, and starting it again
+- [Pausing and resuming](#pausing-and-resuming) — ending a run, and starting it again · [pausing](#pausing) · [resuming (rarely needed)](#resuming-rarely-needed)
 - [Concurrency](#concurrency) — one reader
 
 ## Quick start
@@ -152,7 +152,7 @@ What it sets:
 | `MaxDataFramesSize` | `StandardMaxDataFramesSize`, 4 KB | a bigger message ends `Listen` with an error. `StandardClosePayloadFor` maps it to 1009 |
 | `MaxFrameSize` | `StandardMaxFrameSize`, 4 KB | one frame, header included. Raise it with the size, or a bigger one-frame message is refused |
 | `MaxDataFrameCount` | `StandardMaxDataFrameCount`, 16 | comes from the size, so raise both together |
-| `FrameReadTimeout` | `StandardFrameReadTimeout`, 60 seconds | ends `Listen` when the peer sends nothing for 60 seconds. Send a ping every 30 seconds or less |
+| `FrameReadTimeout` | `StandardFrameReadTimeout`, 60 seconds | ends `Listen` when no whole frame arrives in 60 seconds. Send a ping every 30 seconds or less |
 
 What it leaves to you: the `Text`, `Binary` or `Data` hook, and closing the
 connection after `Listen` returns.
@@ -188,9 +188,11 @@ close right after the close frames. A client SHOULD wait for the server to
 close first. The Listener does not know which side it is on, so your code
 closes.
 
-To wait as a client: keep reading after the close frames, with a deadline,
-until the read fails. Then close. `conn.Close()` on a TLS connection also ends
-the TLS session, which 7.1.1 asks for.
+To wait as a client: keep reading after the close frames, with
+`FrameReadTimeout` set, until the read fails. A deadline you set yourself does
+not work here: the Listener replaces it before each frame. Then close.
+`conn.Close()` on a TLS connection also ends the TLS session, which 7.1.1 asks
+for.
 
 ### It never writes anything
 
@@ -231,7 +233,7 @@ A Listener has two configs:
 | Config | Set by | Can change |
 |---|---|---|
 | `NewListenerConfig` | `wlgows.NewListener(conn, config)` | no: fixed for the Listener's life |
-| `ListenerConfig` | `listener.SetConfig(config)` | yes: any time, from any goroutine |
+| `ListenerConfig` | `listener.SetConfig(config)` | yes: any time, from any goroutine (but the `Data` hook has rules: see [The Data hook](#the-data-hook)) |
 
 ### `NewListenerConfig`
 
@@ -251,14 +253,15 @@ has RSV1 set, and the Listener refuses it with `ErrReservedBitsSet`.
 ### `ListenerConfig`
 
 `SetConfig` copies the whole `ListenerConfig` under a lock. You can call it
-before `Listen`, between runs, or inside a hook.
+before `Listen`, between runs, or inside a hook. `Data` is the one exception:
+see [The Data hook](#the-data-hook) before you turn it on or off.
 
 | Item | Type | Zero value | What it is |
 |---|---|---|---|
 | `MaxDataFramesSize` | `uint64` | no limit | bytes of one message's frames as they arrive, headers included. Checked at each header |
 | `MaxDataFrameCount` | `uint64` | no limit | how many frames one message may have |
 | `MaxFrameSize` | `uint64` | no limit | bytes of one data or reserved-opcode frame, header included. Checked at its header |
-| `FrameReadTimeout` | `time.Duration` | no timeout | the time limit to read one frame |
+| `FrameReadTimeout` | `time.Duration` | no limit | the time limit to wait for one frame and read all of it. Set before each frame (cleared when 0), so it replaces any deadline you set |
 | `Ping` | `func(*Frame)` | frames dropped | [5.5.2, 5.5.3](#hooks): answer with a pong with the same payload |
 | `Pong` | `func(*Frame)` | frames dropped | [5.5.3](#hooks): no answer expected, so nil is fine |
 | `Close` | `func(*Frame)` | frames dropped | [5.5.1](#hooks): answer with a close unless this side sent one, then `PauseListen` |
@@ -300,8 +303,8 @@ already limits memory. Too low refuses good messages.
 Why the count exists: an empty frame adds only 2 bytes to `MaxDataFramesSize`
 (6 bytes from a client). But it still uses the memory of a whole `Frame`.
 
-**With the `Data` hook, `MaxDataFramesSize` must fit the whole stream**, not
-one frame. See [The Data hook](#the-data-hook).
+**With the `Data` hook, `MaxDataFramesSize` and `MaxDataFrameCount` must fit
+the whole message**, not one frame. See [The Data hook](#the-data-hook).
 
 Each item's full doc:
 
@@ -361,11 +364,19 @@ With `Data`, your code must do more:
 - Ask `listener.IsCurrentMsgDeflated()` whether the message is compressed.
 - Check UTF-8 on text yourself. One frame cannot be checked alone.
 - The limits still apply, and empty frames still arrive.
-- Set `Data` between messages, not during one.
 
-`MaxDataFramesSize` covers the whole message, so it must fit the whole stream.
-A single frame could then use all of that limit. So also set `MaxFrameSize`: it
-limits the size of each frame.
+**Do not turn `Data` on or off in the middle of a message.** Inside `Data`,
+turn it off only on the frame where `frame.FIN` is true. Inside `Text` or
+`Binary`, you can turn it on or off at any time. Inside another hook, or after
+`Listen` returns, only while `listener.GetCurrentMsgOpcode()` is 0. Otherwise a
+hook gets only part of the message, and `Listen` can fail with a protocol error
+such as `ErrInvalidUTF8`, though the peer did nothing wrong. Do not turn it on
+or off from another goroutine while `Listen` runs: from there you cannot tell
+whether a message is open.
+
+`MaxDataFramesSize` and `MaxDataFrameCount` cover the whole message, so both
+must fit it. A single frame could then use all of the size limit. So also set
+`MaxFrameSize`: it limits the size of each frame.
 
 Examples, for messages compressed or not:
 [Large messages: the Data hook](./READING.md#large-messages-the-data-hook).
@@ -381,12 +392,12 @@ close. The Listener keeps reading after `Close`, so your `Close` hook must call
 
 `Listen` returns `nil` after `PauseListen(nil)`, if nothing else went wrong.
 `PauseListen(err)` makes `Listen` return `err`, so you can say why you stopped,
-for example a shutdown. The first pause wins. A later one is ignored.
+for example a shutdown.
 
 After a pause, you often close the connection to end a blocked read. The read
 then fails too. `Listen` returns both errors **joined**, and `errors.Is` finds
-either one. So an error does not always mean the peer did something
-wrong.
+either one. After `PauseListen(nil)`, it returns the read error alone. So an
+error does not always mean the peer did something wrong.
 
 `StandardClosePayloadFor` does not know your own errors. For them, it returns
 `nil` (see group 4). If your error needs a close code, check for it before you
@@ -442,8 +453,10 @@ first. You decide, so `StandardClosePayloadFor` returns `nil`.
 ### 3. You used the Listener wrong
 
 - `ErrListenerConnIsNil`: the Listener has no connection. `NewListener` was
-  called with a nil `conn`, or the Listener was built by hand.
-- `ErrListenerIsListening`: a second `Listen` started while one was running.
+  called with a nil `conn`.
+- `ErrListenerIsListening`: a second `Listen` started before the first one
+  returned. This includes a `Listen` started after `PauseListen`, while the
+  first one can still be waiting in its read.
 
 Both come back before anything is read.
 
@@ -495,17 +508,61 @@ hook, your code does both. A nil hook drops it, like any nil hook.
 
 ## Pausing and resuming
 
+### Pausing
+
 `PauseListen(err)` ends the run, and `Listen` returns `err`. Pass `nil` to stop
-without an error. You can call it from any goroutine. When nothing is
-listening, it does nothing.
+without an error. You can call it at any time, from any goroutine, including
+from a hook. It never waits for the read. When nothing is listening, it does
+nothing.
 
-The Listener sees a pause only **between frames**. While it waits for the next
-frame, the pause has no effect. If the peer is silent, the read stays blocked.
-Only closing the connection unblocks it.
+Only the first pause counts. A later `PauseListen` is dropped with its error.
 
-Calling `Listen` again continues where it stopped. A message that has not
-received all its frames is kept, so you can change the config in between
-without losing frames.
+The Listener sees a pause only **between frames**, after a frame's hook
+returns. A frame it is reading when you pause is still handled first.
+
+If the Listener is waiting for a frame, the pause waits too: until a frame
+arrives, `FrameReadTimeout` runs out, or you close the connection. To end the
+wait at once, close the connection after `PauseListen`. `Listen` then returns
+your error, often joined with the read error (after `PauseListen(nil)`, the
+read error alone). Do not resume after you close the connection, whatever
+`Listen` returned. If you close first, the read error may come back alone.
+
+### Resuming (rarely needed)
+
+To resume, call `Listen` again. It continues where it stopped.
+
+We recommend calling `PauseListen` from a hook when you plan to resume. A hook
+runs inside the read loop, so the Listener sees that pause before the next
+frame, and no other hook's pause can come first. From another goroutine,
+your pause can race with a hook's pause, for example the Close hook's. Only
+the first pause counts, and every later one is dropped, yours or the hook's.
+So `Listen` may return the hook's error instead of yours, or yours instead of
+the hook's.
+
+**Resume only when `Listen` returned exactly the error you paused with.** Check
+with `==`, not `errors.Is`. A pause joined with a read error matches
+`errors.Is`, but the read may have stopped in the middle of a frame. Pause with
+a non-nil error of your own, so neither a read error nor the `nil` pause of
+`RFC6455CloseHook` can equal it.
+
+```go
+var errPauseToResume = errors.New("pause to resume")
+
+// A hook, or another goroutine, calls listener.PauseListen(errPauseToResume).
+var err error
+for {
+	err = listener.Listen()
+	if err != errPauseToResume {
+		break
+	}
+	// Change the config here if you need to.
+}
+// Handle err as in "Putting it together": it uses StandardClosePayloadFor
+// and says when to close.
+```
+
+A pause can land in the middle of a message, so read
+[The Data hook](#the-data-hook) before you turn `Data` on or off.
 
 ## Concurrency
 

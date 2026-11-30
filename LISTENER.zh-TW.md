@@ -19,7 +19,7 @@ message 的 frame 組起來，再依 frame 的種類呼叫你的 hook。
 - [Configuration](#configuration) — `NewListenerConfig`、`SetConfig`，以及上限
 - [Hooks](#hooks) — 哪種 frame 交給哪個 hook，以及 RFC 要求你做什麼
 - [Errors](#errors) — 四種 error，以及哪幾種要回 close frame · [1. 某個 frame 違反規則](#1-某個-frame-違反規則) · [2. 連線斷了](#2-連線斷了) · [3. Listener 用錯了](#3-listener-用錯了) · [4. 其他 error](#4-其他-error) · [完整的處理方式](#完整的處理方式)
-- [暫停與繼續](#暫停與繼續) — 結束一次執行，再繼續
+- [暫停與繼續](#暫停與繼續) — 結束一次執行，再繼續 · [暫停](#暫停) · [繼續（通常用不到）](#繼續通常用不到)
 - [Concurrency](#concurrency) — 只用一個讀取者
 
 ## Quick start
@@ -148,7 +148,7 @@ err := listener.Listen()
 | `MaxDataFramesSize` | `StandardMaxDataFramesSize`，4 KB | 更大的 message 會讓 `Listen` 以 error 結束。`StandardClosePayloadFor` 把它對應到 1009 |
 | `MaxFrameSize` | `StandardMaxFrameSize`，4 KB | 單一 frame，包含 header。要和 `MaxDataFramesSize` 一起調高，否則只有一個 frame 的大 message 會被拒絕 |
 | `MaxDataFrameCount` | `StandardMaxDataFrameCount`，16 | 由 `MaxDataFramesSize` 算出來，所以兩者要一起調高 |
-| `FrameReadTimeout` | `StandardFrameReadTimeout`，60 秒 | 對方 60 秒都沒送東西時，結束 `Listen`。請每 30 秒以內送一次 ping |
+| `FrameReadTimeout` | `StandardFrameReadTimeout`，60 秒 | 60 秒內沒有收到一個完整的 frame 時，結束 `Listen`。請每 30 秒以內送一次 ping |
 
 留給你的：`Text`、`Binary` 或 `Data` hook，以及 `Listen` 回傳後關閉連線。
 
@@ -179,7 +179,8 @@ Listener 的 hook 會替你處理寫出。關閉與存活偵測永遠要你自�
 RFC 6455 5.5.1 要求兩端在不同時間關閉。server MUST 在 close frame 之後馬上關閉。
 client SHOULD 等 server 先關閉。Listener 不知道自己在哪一端，所以由你的程式關閉。
 
-client 要等的話：在 close frame 之後繼續讀取，並設一個 deadline，直到讀取失敗，再關閉。
+client 要等的話：在 close frame 之後繼續讀取，並設好 `FrameReadTimeout`，直到讀取失敗。
+自己設的 deadline 在這裡沒有用：Listener 每讀一個 frame 之前都會換掉它。然後再關閉。
 在 TLS 連線上呼叫 `conn.Close()` 也會結束 TLS session，這是 7.1.1 的要求。
 
 ### 它不會寫出任何東西
@@ -218,7 +219,7 @@ Listener 有兩份設定：
 | 設定 | 由誰設定 | 能不能改 |
 |---|---|---|
 | `NewListenerConfig` | `wlgows.NewListener(conn, config)` | 不能：Listener 存在期間都固定 |
-| `ListenerConfig` | `listener.SetConfig(config)` | 能：任何時候、任何 goroutine 都可以 |
+| `ListenerConfig` | `listener.SetConfig(config)` | 能：任何時候、任何 goroutine 都可以（但 `Data` hook 有規則：見 [Data hook](#data-hook)） |
 
 ### `NewListenerConfig`
 
@@ -238,14 +239,14 @@ RSV1，Listener 會以 `ErrReservedBitsSet` 拒絕。
 ### `ListenerConfig`
 
 `SetConfig` 會加 lock，複製整份 `ListenerConfig`。你可以在 `Listen` 之前、兩次執行之間，
-或在 hook 裡呼叫它。
+或在 hook 裡呼叫它。只有 `Data` 例外：要開啟或關閉它之前，先看 [Data hook](#data-hook)。
 
 | 項目 | 型別 | 零值 | 說明 |
 |---|---|---|---|
 | `MaxDataFramesSize` | `uint64` | 沒有上限 | 一個 message 所有 frame 收到時的總 byte 數，包含 header。每讀到一個 header 就檢查一次 |
 | `MaxDataFrameCount` | `uint64` | 沒有上限 | 一個 message 最多幾個 frame |
 | `MaxFrameSize` | `uint64` | 沒有上限 | 一個 data frame 或保留 opcode frame 的 byte 數，包含 header。讀到它的 header 時就檢查 |
-| `FrameReadTimeout` | `time.Duration` | 沒有 timeout | 讀取一個 frame 的時間上限 |
+| `FrameReadTimeout` | `time.Duration` | 沒有上限 | 等待一個 frame 並讀完它的時間上限。每個 frame 之前都會重設（為 0 時清除），所以會取代你自己設的 deadline |
 | `Ping` | `func(*Frame)` | frame 被丟掉 | [5.5.2、5.5.3](#hooks)：回一個 payload 相同的 pong |
 | `Pong` | `func(*Frame)` | frame 被丟掉 | [5.5.3](#hooks)：不需要回應，所以 nil 也沒問題 |
 | `Close` | `func(*Frame)` | frame 被丟掉 | [5.5.1](#hooks)：除非這一端送過，否則回一個 close，然後 `PauseListen` |
@@ -282,8 +283,8 @@ opcode 的 frame 只受 `MaxFrameSize` 限制。
 為什麼要限制數量：一個空的 frame 只佔 `MaxDataFramesSize` 2 byte（client 送來的是
 6 byte），卻要佔用一整個 `Frame` 的記憶體。
 
-**用 `Data` hook 時，`MaxDataFramesSize` 要容得下整個 stream**，而不是一個 frame。
-見 [Data hook](#data-hook)。
+**用 `Data` hook 時，`MaxDataFramesSize` 與 `MaxDataFrameCount` 要容得下整個
+message**，而不是一個 frame。見 [Data hook](#data-hook)。
 
 每一項的完整說明：
 
@@ -342,10 +343,17 @@ Listener 檢查的是**整個 message**，而不是每個 frame，因為一個 f
 - 呼叫 `listener.IsCurrentMsgDeflated()` 確認 message 有沒有壓縮。
 - 自己檢查 text 的 UTF-8。單一 frame 無法單獨檢查。
 - 上限仍然有效，空的 frame 也還是會收到。
-- 在兩個 message 之間設定 `Data`，不要在 message 進行中設定。
 
-`MaxDataFramesSize` 涵蓋整個 message，所以要容得下整個 stream。這樣一來，單一 frame
-也可能用掉整個上限。所以也要設 `MaxFrameSize`：它限制每個 frame 的大小。
+**不要在 message 進行中開啟或關閉 `Data`。** 在 `Data` 裡，只能在 `frame.FIN` 為 true
+的那個 frame 關閉它。在 `Text` 或 `Binary` 裡，隨時都可以開啟或關閉。在其他 hook 裡，
+或 `Listen` 回傳之後，只能在 `listener.GetCurrentMsgOpcode()` 為 0 時開啟或關閉。
+否則 hook 只會拿到 message 的一部分，`Listen` 也可能回傳 protocol error，例如
+`ErrInvalidUTF8`，但對方其實沒有做錯任何事。`Listen` 執行時，不要從其他 goroutine 開啟
+或關閉它：在那裡，你無法知道有沒有 message 正在進行。
+
+`MaxDataFramesSize` 與 `MaxDataFrameCount` 涵蓋整個 message，所以兩者都要容得下它。
+這樣一來，單一 frame 也可能用掉整個大小上限。所以也要設 `MaxFrameSize`：它限制每個
+frame 的大小。
 
 壓縮與沒壓縮的例子都在
 [大型 message：Data hook](./READING.zh-TW.md#大型-messagedata-hook)。
@@ -360,10 +368,10 @@ message 還是會送到 `Text` 或 `Binary`。
 
 呼叫 `PauseListen(nil)` 之後，如果沒有其他問題，`Listen` 回傳 `nil`。
 `PauseListen(err)` 會讓 `Listen` 回傳 `err`，讓你說明停止的原因，例如服務要關閉。
-第一次暫停才算數，之後的會被忽略。
 
 暫停之後，你常常會關閉連線，好結束卡住的讀取。這時讀取也會失敗。`Listen` 會把兩個
-error **合併**回傳，`errors.Is` 兩個都找得到。所以有 error 不一定代表對方做錯了什麼。
+error **合併**回傳，`errors.Is` 兩個都找得到。呼叫 `PauseListen(nil)` 之後，只會回傳
+讀取的 error。所以有 error 不一定代表對方做錯了什麼。
 
 `StandardClosePayloadFor` 不認得你自己的 error，對它們會回傳 `nil`（見第 4 種）。如果你的
 error 需要 close code，請在呼叫 `StandardClosePayloadFor` 之前先自己判斷。
@@ -413,9 +421,10 @@ read timeout 來自你自己設的 `FrameReadTimeout`，不是對方的錯。連
 
 ### 3. Listener 用錯了
 
-- `ErrListenerConnIsNil`：Listener 沒有連線。可能是呼叫 `NewListener` 時傳進去的
-  `conn` 是 nil，或 Listener 是自己手動建立的。
-- `ErrListenerIsListening`：一個 `Listen` 還在執行時，又開始了第二個。
+- `ErrListenerConnIsNil`：Listener 沒有連線。呼叫 `NewListener` 時傳進去的 `conn`
+  是 nil。
+- `ErrListenerIsListening`：第一個 `Listen` 還沒回傳，就開始了第二個。在
+  `PauseListen` 之後開始的 `Listen` 也算：第一個 `Listen` 可能還卡在讀取。
 
 兩者都在讀取任何東西之前就回傳。
 
@@ -462,14 +471,55 @@ payload 裡的 `Reason` 是空的。想告訴對方原因，請在送出前設�
 
 ## 暫停與繼續
 
+### 暫停
+
 `PauseListen(err)` 結束這次執行，`Listen` 回傳 `err`。傳 `nil` 可以不帶 error 停止。
-任何 goroutine 都可以呼叫它。`Listen` 沒在執行時，呼叫它不會有任何作用。
+任何時候、任何 goroutine 都可以呼叫它，hook 裡也可以。它不會等讀取結束。`Listen` 沒在
+執行時，呼叫它不會有任何作用。
 
-Listener 只在**兩個 frame 之間**才會發現暫停。在等待下一個 frame 的期間，暫停還不會
-生效。如果對方都不送東西，讀取會一直卡住。只有關閉連線才能讓它結束。
+只有第一次暫停算數。之後的 `PauseListen` 會連同它的 error 一起被丟掉。
 
-再呼叫一次 `Listen`，會從停下的地方繼續。還沒收齊所有 frame 的 message 會保留下來，所以
-你可以在中間改設定，不會漏掉 frame。
+Listener 只在**兩個 frame 之間**才會發現暫停，也就是一個 frame 的 hook 回傳之後。
+你暫停時正在讀的 frame，還是會先處理完。
+
+如果 Listener 正在等待 frame，暫停也會跟著等：直到 frame 到達、`FrameReadTimeout`
+到期，或你關閉連線。想馬上結束等待，就在 `PauseListen` 之後關閉連線。這時 `Listen`
+會回傳你的 error，通常會和讀取的 error 合併（`PauseListen(nil)` 之後，只有讀取的
+error）。關閉連線之後，不管 `Listen` 回傳什麼，都不要繼續。如果先關閉連線，可能只會
+回傳讀取的 error。
+
+### 繼續（通常用不到）
+
+要繼續，就再呼叫一次 `Listen`。它會從停下的地方繼續。
+
+如果你打算繼續，建議從 hook 呼叫 `PauseListen`。hook 在 read loop 裡執行，所以
+Listener 在下一個 frame 之前就會看到這次暫停，其他 hook 的暫停也不可能搶先。從其他 goroutine
+呼叫時，你的暫停可能和某個 hook 的暫停互相搶先，例如 Close hook 的。只有第一次暫停
+算數，之後的都會被丟掉，不管是你的還是 hook 的。所以 `Listen` 回傳的可能是 hook 的
+error 而不是你的，也可能是你的而不是 hook 的。
+
+**只有在 `Listen` 回傳的正好是你暫停時用的 error，才繼續。** 用 `==` 檢查，不要用
+`errors.Is`。和讀取 error 合併的暫停也符合 `errors.Is`，但讀取可能停在某個 frame 的
+中間。請用你自己的非 nil error 暫停，這樣讀取的 error 和 `RFC6455CloseHook` 的 `nil`
+暫停都不會等於它。
+
+```go
+var errPauseToResume = errors.New("pause to resume")
+
+// hook 或其他 goroutine 呼叫 listener.PauseListen(errPauseToResume)。
+var err error
+for {
+	err = listener.Listen()
+	if err != errPauseToResume {
+		break
+	}
+	// 需要的話，在這裡改設定。
+}
+// 照「完整的處理方式」處理 err：它用到 StandardClosePayloadFor，
+// 也說明了什麼時候關閉。
+```
+
+暫停可能落在 message 中間，所以開啟或關閉 `Data` 之前，先看 [Data hook](#data-hook)。
 
 ## Concurrency
 

@@ -41,7 +41,7 @@ defer netConn.Close()
   Without a port, `ws://` dials 80 and `wss://` dials 443 (RFC 6455 3).
 - **The context** bounds the TCP connect and, for `wss://`, the TLS handshake.
   It stops mattering once `DialContext` returns. To bound the WebSocket
-  handshake and the frames, use `netConn.SetDeadline`.
+  handshake, use `netConn.SetDeadline`.
 - **The dialer** sets options such as `Timeout` and `KeepAlive`. `nil` means a
   default one.
 

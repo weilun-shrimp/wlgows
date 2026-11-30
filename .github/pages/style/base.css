@@ -107,9 +107,12 @@ p, li {
 }
 
 /* Chinese breaks between any two characters, even inside a word. On short
-   centered lines, break only at punctuation and spaces instead. */
+   centered lines, break only at punctuation and spaces instead. Safari does
+   not break at ， or 。 here, so a piece too wide for the screen breaks
+   between characters. */
 :lang(zh-TW) :is(.hero .headline, .hero .subline, .section-subtitle, .section-title-sub) {
   word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
 /* Read by search engines and screen readers, not shown. For a heading whose

@@ -24,9 +24,18 @@ func TestNewListener(t *testing.T) {
 	if l.permessageDeflateAgreedConfig != agreed {
 		t.Error("permessageDeflateAgreedConfig was not set")
 	}
-	// The zero Listener panics on the first Lock, which is why this exists.
-	if l.configLocker == nil || l.listenLocker == nil {
-		t.Error("NewListener must populate both lockers")
+	// The zero Listener panics on the first Lock or TryLock, which is why this
+	// exists.
+	if l.configLocker == nil || l.listenLocker == nil || l.pauseLocker == nil {
+		t.Error("NewListener must populate all three lockers")
+	}
+	// With a nil pauseChan, PauseListen could never stop Listen. It needs room
+	// for one pause: the first.
+	if cap(l.pauseChan) != 1 {
+		t.Errorf("pauseChan has room for %d pause(s), want 1", cap(l.pauseChan))
+	}
+	if l.currentDataFrames == nil {
+		t.Error("currentDataFrames should be ready for the first frame")
 	}
 }
 

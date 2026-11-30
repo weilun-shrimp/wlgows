@@ -99,7 +99,6 @@ func TestConnRFC6455PongHook(t *testing.T) {
 func TestConnRFC6455CloseHook(t *testing.T) {
 	conn, sent := hookConn()
 	l := NewListener(conn, NewListenerConfig{})
-	l.pauseChan = make(chan error, 1) // a run to release
 	body := (&ClosePayload{StatusCode: CloseNormalClosure, Reason: "bye"}).Bytes()
 
 	conn.RFC6455CloseHook(l)(&Frame{Opcode: OpcodeClose, FIN: true, PayloadData: body})
@@ -113,8 +112,14 @@ func TestConnRFC6455CloseHook(t *testing.T) {
 	if !bytes.Equal((*sent)[0].PayloadData, body) {
 		t.Errorf("payload = % x, want % x — the status code is echoed", (*sent)[0].PayloadData, body)
 	}
-	if l.pauseChan != nil {
-		t.Error("the run was not paused")
+	// The peer said why in its close payload, so the pause carries nil.
+	select {
+	case err := <-l.pauseChan:
+		if err != nil {
+			t.Errorf("paused with %v, want nil", err)
+		}
+	default:
+		t.Error("nothing is waiting in pauseChan")
 	}
 
 	// One close each way: this side has now sent one, so the peer's answer gets
@@ -131,8 +136,6 @@ func TestConnRFC6455CloseHook(t *testing.T) {
 func TestConnRFC6455UnknownHook(t *testing.T) {
 	conn, sent := hookConn()
 	l := NewListener(conn, NewListenerConfig{})
-	pauseChan := make(chan error, 1)
-	l.pauseChan = pauseChan
 
 	conn.RFC6455UnknownHook(l)(&Frame{Opcode: 0xB, FIN: true})
 
@@ -143,11 +146,13 @@ func TestConnRFC6455UnknownHook(t *testing.T) {
 	if (*sent)[0].Opcode != OpcodeClose || !bytes.Equal((*sent)[0].PayloadData, want) {
 		t.Errorf("built %+v, want a close carrying 1002", (*sent)[0])
 	}
-	if l.pauseChan != nil {
-		t.Error("the run was not paused")
-	}
 	// 5.2 fails the connection, so Listen returns an error, not nil.
-	if err := <-pauseChan; !errors.Is(err, ErrReservedOpcode) {
-		t.Errorf("paused with %v, want %v", err, ErrReservedOpcode)
+	select {
+	case err := <-l.pauseChan:
+		if !errors.Is(err, ErrReservedOpcode) {
+			t.Errorf("paused with %v, want %v", err, ErrReservedOpcode)
+		}
+	default:
+		t.Error("nothing is waiting in pauseChan")
 	}
 }

@@ -67,14 +67,16 @@ var (
 var (
 	// ErrListenerIsListening is returned by Listen when a Listen is already
 	// running on the same Listener. Two read loops on one connection would each
-	// take an arbitrary subset of the frames.
+	// take an arbitrary subset of the frames. After PauseListen, Listen can
+	// still be waiting in its read. Until that Listen returns, another Listen
+	// gets this error.
 	ErrListenerIsListening = errors.New("listener is already listening")
 
 	// ErrListenerConnIsNil is a Listen on a Listener with no connection:
-	// NewListener was given a nil conn, or the Listener was built by hand.
-	// Reading from it would panic on the first frame instead of saying what is
-	// wrong. A nil *Conn is not caught: inside the ListenerConn interface it is
-	// not nil, so Listen panics on the first frame.
+	// NewListener was given a nil conn. Reading from it would panic on the
+	// first frame instead of saying what is wrong. A nil *Conn is not caught:
+	// inside the ListenerConn interface it is not nil, so Listen panics on the
+	// first frame.
 	ErrListenerConnIsNil = errors.New("listener has no conn")
 
 	// ErrContinuationFrameWithoutMsg is a continuation frame with no fragmented

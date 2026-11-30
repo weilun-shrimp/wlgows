@@ -11,193 +11,337 @@ import (
 )
 
 /*
-listen is only the assembly of two halves, so this is only about the assembly:
-claimListen, then listenFrames, then pauseListen — with all three stubbed. What
-claimListen and listenFrames actually do is tested where they live.
+listen takes pauseLocker around TryLock and the drop of the waiting pause, then
+holds listenLocker until listenFrames returns. A missed Unlock makes every later
+Listen return ErrListenerIsListening, or blocks every PauseListen, so the
+recorded lock steps are what make it visible.
 */
 func TestListenerListen(t *testing.T) {
 	t.Run("order", func(t *testing.T) {
 		var steps []string
-		claimed := make(chan error, 1)
-		var looped <-chan error
-
-		err := (&Listener{configLocker: &sync.Mutex{}}).listen(listenDI{
-			claimListen: func() (chan error, error) {
-				steps = append(steps, "claimListen")
-				return claimed, nil
+		pauseChan := make(chan error, 1)
+		l := &Listener{conn: &fakeListenerConn{}, pauseChan: pauseChan}
+		l.pauseLocker = fakeFuncLocker{
+			lock:   func() { steps = append(steps, "pause lock") },
+			unlock: func() { steps = append(steps, "pause unlock") },
+		}
+		l.listenLocker = fakeFuncLocker{
+			tryLock: func() bool {
+				steps = append(steps, "listen try lock")
+				return true
 			},
-			listenFrames: func(pauseChan <-chan error) error {
+			unlock: func() { steps = append(steps, "listen unlock") },
+		}
+		var gotListenFramesPauseChan <-chan error
+
+		err := l.listen(listenDI{
+			listenFrames: func(listenFramesPauseChan <-chan error) error {
 				steps = append(steps, "listenFrames")
-				looped = pauseChan
+				gotListenFramesPauseChan = listenFramesPauseChan
 				return nil
 			},
-			pauseListen: func(error) { steps = append(steps, "pauseListen") },
 		})
 
 		if err != nil {
 			t.Fatalf("listen: %v", err)
 		}
-		if got := strings.Join(steps, ","); got != "claimListen,listenFrames,pauseListen" {
-			t.Errorf("steps = %s, want claimListen,listenFrames,pauseListen", got)
+		// pauseLocker is given back before listenFrames, so a hook can pause.
+		// listenLocker is held until listenFrames returns.
+		want_steps := []string{"pause lock", "listen try lock", "pause unlock", "listenFrames", "listen unlock"}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
 		}
-		// listenFrames has to watch the channel claimListen just made, or
-		// PauseListen closes one nothing is selecting on.
-		if looped != claimed {
-			t.Error("listenFrames was given a different channel than claimListen returned")
-		}
-	})
-
-	// Nothing was claimed, so there is nothing for pauseListen to release and
-	// nothing for listenFrames to read.
-	t.Run("claimListen fails", func(t *testing.T) {
-		want := errors.New("refused")
-		var steps []string
-
-		err := (&Listener{configLocker: &sync.Mutex{}}).listen(listenDI{
-			claimListen:  func() (chan error, error) { return nil, want },
-			listenFrames: func(<-chan error) error { steps = append(steps, "listenFrames"); return nil },
-			pauseListen:  func(error) { steps = append(steps, "pauseListen") },
-		})
-
-		if !errors.Is(err, want) {
-			t.Errorf("err = %v, want %v", err, want)
-		}
-		if len(steps) != 0 {
-			t.Errorf("ran %v after claimListen failed", steps)
+		// listenFrames has to watch the channel PauseListen sends on, and
+		// listen must not replace it.
+		if gotListenFramesPauseChan != pauseChan || l.pauseChan != pauseChan {
+			t.Error("listenFrames was not given the Listener's own pauseChan")
 		}
 	})
 
-	// pauseListen is deferred, so it has to run on the way out however
-	// listenFrames ended — otherwise a failed run leaves the Listener claimed
-	// forever.
-	t.Run("listenFrames fails", func(t *testing.T) {
-		want := errors.New("read failed")
-		released := false
-
-		err := (&Listener{configLocker: &sync.Mutex{}}).listen(listenDI{
-			claimListen:  func() (chan error, error) { return make(chan error, 1), nil },
-			listenFrames: func(<-chan error) error { return want },
-			pauseListen:  func(error) { released = true },
-		})
-
-		if !errors.Is(err, want) {
-			t.Errorf("err = %v, want %v", err, want)
-		}
-		if !released {
-			t.Error("pauseListen was never called")
-		}
-	})
-}
-
-/*
-claimListen decides whether a run may start at all, and every path out of it
-takes the lock and gives it back — a missed Unlock deadlocks the next caller
-rather than failing, so the recorded lock steps are what make it visible.
-*/
-func TestListenerClaimListen(t *testing.T) {
-	t.Run("ok", func(t *testing.T) {
-		var steps []string
-		l := &Listener{configLocker: &sync.Mutex{}, conn: &fakeListenerConn{}}
-		l.listenLocker = fakeFuncLocker{
-			lock:   func() { steps = append(steps, "listen lock") },
-			unlock: func() { steps = append(steps, fmt.Sprintf("listen unlock claimed=%v", l.pauseChan != nil)) },
-		}
-
-		pauseChan, err := l.claimListen()
-
-		if err != nil {
-			t.Fatalf("claimListen: %v", err)
-		}
-		if pauseChan == nil {
-			t.Fatal("no channel returned")
-		}
-		// The Listener has to hold the same channel, or PauseListen closes
-		// something the run is not watching.
-		if l.pauseChan != pauseChan {
-			t.Error("the returned channel is not the one stored on the Listener")
-		}
-		if l.currentDataFrames == nil {
-			t.Error("currentDataFrames should be ready for the first frame")
-		}
-		// The claim is made before the unlock.
-		if want := []string{"listen lock", "listen unlock claimed=true"}; !slices.Equal(steps, want) {
-			t.Errorf("steps %q, want %q", steps, want)
-		}
-	})
-
-	// pauseChan being set is what says a run already has the Listener.
+	// A refused TryLock returns ErrListenerIsListening, gives pauseLocker back,
+	// and leaves the waiting pause.
 	t.Run("already listening", func(t *testing.T) {
-		running := make(chan error, 1)
 		var steps []string
-		l := &Listener{configLocker: &sync.Mutex{}, pauseChan: running}
-		l.listenLocker = fakeFuncLocker{
-			lock:   func() { steps = append(steps, "listen lock") },
-			unlock: func() { steps = append(steps, fmt.Sprintf("listen unlock claimed=%v", l.pauseChan != nil)) },
+		l := &Listener{pauseChan: make(chan error, 1)}
+		l.pauseLocker = fakeFuncLocker{
+			lock:   func() { steps = append(steps, "pause lock") },
+			unlock: func() { steps = append(steps, "pause unlock") },
 		}
+		l.listenLocker = fakeFuncLocker{
+			tryLock: func() bool {
+				steps = append(steps, "listen try lock")
+				return false
+			},
+			unlock: func() {
+				steps = append(steps, "listen unlock")
+				t.Error("Unlock was called, but TryLock failed")
+			},
+		}
+		l.pauseChan <- errors.New("for the Listen that holds the lock")
 
 		// conn is left nil on purpose: the refusal has to come first, so a
-		// Listener already running is never reported as unbuilt.
-		_, err := l.claimListen()
+		// Listener already running is never reported as having no conn.
+		err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error {
+				steps = append(steps, "listenFrames")
+				return nil
+			},
+		})
 
 		if !errors.Is(err, ErrListenerIsListening) {
 			t.Errorf("err = %v, want ErrListenerIsListening", err)
 		}
-		if l.pauseChan != running {
-			t.Error("the running channel was replaced")
+		want_steps := []string{"pause lock", "listen try lock", "pause unlock"}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
 		}
-		if want := []string{"listen lock", "listen unlock claimed=true"}; !slices.Equal(steps, want) {
-			t.Errorf("steps %q, want %q — the refusal path must give the lock back", steps, want)
+		// The pause belongs to the Listen that holds the lock, so a refused
+		// Listen must leave it.
+		if len(l.pauseChan) != 1 {
+			t.Errorf("%d pause(s) waiting, want 1: a refused Listen must not drain it", len(l.pauseChan))
 		}
 	})
 
-	// A Listener built by hand, or by NewListener with a nil conn, reaches here
-	// with nothing to read from.
+	// A Listener built by NewListener with a nil conn reaches here with nothing
+	// to read from.
 	t.Run("nil conn", func(t *testing.T) {
 		var steps []string
-		l := &Listener{configLocker: &sync.Mutex{}}
+		l := &Listener{pauseChan: make(chan error, 1)}
+		l.pauseLocker = fakeFuncLocker{
+			lock:   func() { steps = append(steps, "pause lock") },
+			unlock: func() { steps = append(steps, "pause unlock") },
+		}
 		l.listenLocker = fakeFuncLocker{
-			lock:   func() { steps = append(steps, "listen lock") },
-			unlock: func() { steps = append(steps, fmt.Sprintf("listen unlock claimed=%v", l.pauseChan != nil)) },
+			tryLock: func() bool {
+				steps = append(steps, "listen try lock")
+				return true
+			},
+			unlock: func() { steps = append(steps, "listen unlock") },
 		}
 
-		_, err := l.claimListen()
+		err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error {
+				steps = append(steps, "listenFrames")
+				return nil
+			},
+		})
 
 		if !errors.Is(err, ErrListenerConnIsNil) {
 			t.Errorf("err = %v, want ErrListenerConnIsNil", err)
 		}
-		// Nothing was claimed, so a later claimListen must still succeed.
-		if l.pauseChan != nil {
-			t.Error("pauseChan was set despite the claim being refused")
-		}
-		if want := []string{"listen lock", "listen unlock claimed=false"}; !slices.Equal(steps, want) {
-			t.Errorf("steps %q, want %q", steps, want)
+		want_steps := []string{"pause lock", "listen try lock", "pause unlock", "listen unlock"}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
 		}
 	})
 
-	// Pausing and starting again must not reset the assembly state, or the next
-	// continuation frame finds no message open and validateFrameHeader calls it a
-	// protocol error.
-	t.Run("keeps currentDataFrames", func(t *testing.T) {
-		l := &Listener{
-			configLocker:           &sync.Mutex{},
-			conn:                   &fakeListenerConn{},
-			currentDataFrames:      DataFrames{{Opcode: OpcodeText, PayloadData: []byte("he")}},
-			currentDataFrameCount:  1,
-			currentDataFramesSize:  2,
-			currentDataFrameOpcode: OpcodeText,
-			listenLocker:           fakeFuncLocker{lock: func() {}, unlock: func() {}},
+	// A pause sent before Listen was called is not for this Listen. It is
+	// dropped before pauseLocker is given back, so no PauseListen can land in
+	// between.
+	t.Run("drops a waiting pause", func(t *testing.T) {
+		var steps []string
+		l := &Listener{conn: &fakeListenerConn{}, pauseChan: make(chan error, 1)}
+		l.pauseLocker = fakeFuncLocker{
+			lock: func() {
+				step := fmt.Sprintf("pause lock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+			},
+			unlock: func() {
+				step := fmt.Sprintf("pause unlock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+			},
+		}
+		l.listenLocker = fakeFuncLocker{
+			tryLock: func() bool {
+				step := fmt.Sprintf("listen try lock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+				return true
+			},
+			unlock: func() { steps = append(steps, "listen unlock") },
+		}
+		l.pauseChan <- errors.New("sent before Listen")
+
+		err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error {
+				steps = append(steps, "listenFrames")
+				return nil
+			},
+		})
+
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		// The pause is still waiting at Lock and TryLock, and gone at Unlock:
+		// the drop happens while pauseLocker is held.
+		want_steps := []string{
+			"pause lock, 1 pause(s) waiting",
+			"listen try lock, 1 pause(s) waiting",
+			"pause unlock, 0 pause(s) waiting",
+			"listenFrames",
+			"listen unlock",
+		}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
+		}
+	})
+
+	// Resuming must find the message the pause left open. If listen reset it,
+	// the next continuation frame would be refused with
+	// ErrContinuationFrameWithoutMsg.
+	t.Run("keeps the open message when resuming", func(t *testing.T) {
+		first_frame := &Frame{Opcode: OpcodeText, RSV1: true, PayloadData: []byte("he")}
+		l := NewListener(&fakeListenerConn{}, NewListenerConfig{})
+		l.currentDataFrames = DataFrames{first_frame}
+		l.currentDataFrameCount = 1
+		l.currentDataFramesSize = 4
+		l.currentDataFrameOpcode = OpcodeText
+		l.currentDataFramesDeflated = true
+
+		err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error { return nil },
+		})
+
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		if len(l.currentDataFrames) != 1 || l.currentDataFrames[0] != first_frame {
+			t.Errorf("currentDataFrames = %v, want only the first frame", l.currentDataFrames)
+		}
+		if l.currentDataFrameCount != 1 || l.currentDataFramesSize != 4 {
+			t.Errorf("currentDataFrameCount = %d, currentDataFramesSize = %d, want 1 and 4",
+				l.currentDataFrameCount, l.currentDataFramesSize)
+		}
+		if l.currentDataFrameOpcode != OpcodeText || !l.currentDataFramesDeflated {
+			t.Errorf("currentDataFrameOpcode = %#x, currentDataFramesDeflated = %v, want text and true",
+				l.currentDataFrameOpcode, l.currentDataFramesDeflated)
+		}
+	})
+
+	// The Unlock is deferred, so it runs however listenFrames ends. Without
+	// it, after a failed listenFrames every later Listen gets
+	// ErrListenerIsListening.
+	t.Run("listenFrames fails", func(t *testing.T) {
+		listenFramesErr := errors.New("read failed")
+		var steps []string
+		l := &Listener{conn: &fakeListenerConn{}, pauseChan: make(chan error, 1)}
+		l.pauseLocker = fakeFuncLocker{
+			lock:   func() { steps = append(steps, "pause lock") },
+			unlock: func() { steps = append(steps, "pause unlock") },
+		}
+		l.listenLocker = fakeFuncLocker{
+			tryLock: func() bool {
+				steps = append(steps, "listen try lock")
+				return true
+			},
+			unlock: func() { steps = append(steps, "listen unlock") },
 		}
 
-		if _, err := l.claimListen(); err != nil {
-			t.Fatalf("claimListen: %v", err)
+		err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error {
+				steps = append(steps, "listenFrames")
+				return listenFramesErr
+			},
+		})
+
+		if !errors.Is(err, listenFramesErr) {
+			t.Errorf("err = %v, want %v", err, listenFramesErr)
+		}
+		want_steps := []string{"pause lock", "listen try lock", "pause unlock", "listenFrames", "listen unlock"}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
+		}
+	})
+
+	// processA's listenFrames blocks, the way a read waits for the next
+	// frame. processB pauses and calls listen. processB must get
+	// ErrListenerIsListening. processA's listenFrames must still find
+	// processB's pause in pauseChan, and processA's listen must return it.
+	// The gap between TryLock and the drop is checked by the lock steps
+	// above, since a test cannot hit it on purpose.
+	t.Run("paused, but listenFrames has not returned", func(t *testing.T) {
+		l := NewListener(&fakeListenerConn{}, NewListenerConfig{})
+		processB_pause_err := errors.New("processB paused")
+
+		processA_listen_returned := make(chan error, 1)
+		// Gets a value once processA is in listenFrames.
+		processA_listening := make(chan struct{})
+		processA_read_blocker := make(chan struct{})
+
+		// processA
+		go func() {
+			processA_listen_returned <- l.listen(listenDI{
+				listenFrames: func(pauseChan <-chan error) error {
+					processA_listening <- struct{}{}
+
+					// Waits like a read for the next frame.
+					<-processA_read_blocker
+					select {
+					case err := <-pauseChan:
+						return err
+					default:
+						t.Error("processA found no pause: processB's listen drained it")
+						return nil
+					}
+				},
+			})
+		}()
+
+		// processB
+		// Wait until processA is in listenFrames. If processA's listen returns
+		// first, fail instead of waiting forever.
+		select {
+		case <-processA_listening:
+		case err := <-processA_listen_returned:
+			t.Fatalf("processA's listen returned %v before listenFrames ran", err)
+		}
+		l.PauseListen(processB_pause_err) // send the pause to processA
+		if err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error {
+				t.Error("processB's listen ran listenFrames")
+				return nil
+			},
+		}); !errors.Is(err, ErrListenerIsListening) {
+			t.Errorf("processB's listen = %v, want ErrListenerIsListening", err)
 		}
 
-		if len(l.currentDataFrames) != 1 || l.currentDataFrameCount != 1 || l.currentDataFramesSize != 2 {
-			t.Errorf("currentDataFrames=%d currentDataFrameCount=%d currentDataFramesSize=%d, want all untouched",
-				len(l.currentDataFrames), l.currentDataFrameCount, l.currentDataFramesSize)
+		close(processA_read_blocker) // let processA's listenFrames return
+		if err := <-processA_listen_returned; !errors.Is(err, processB_pause_err) {
+			t.Errorf("processA's listen = %v, want processB's pause", err)
 		}
-		if l.currentDataFrameOpcode != OpcodeText {
-			t.Error("the message type should have survived the restart")
+
+		// processA's listen has returned, so the refusal is over: processB
+		// can now listen.
+		processB_listen_frames_ran := false
+		if err := l.listen(listenDI{
+			listenFrames: func(<-chan error) error {
+				processB_listen_frames_ran = true
+				return nil
+			},
+		}); err != nil {
+			t.Errorf("processB's second listen = %v, want nil", err)
+		}
+		if !processB_listen_frames_ran {
+			t.Error("processB's second listen did not run listenFrames")
+		}
+	})
+
+	// PauseListen with nothing listening does nothing: the next Listen is not
+	// stopped by it.
+	t.Run("a pause with nothing listening", func(t *testing.T) {
+		l := NewListener(&fakeListenerConn{}, NewListenerConfig{})
+
+		l.PauseListen(errors.New("nothing is listening"))
+		err := l.listen(listenDI{
+			listenFrames: func(pauseChan <-chan error) error {
+				if len(pauseChan) != 0 {
+					t.Errorf("%d pause(s) waiting, want 0", len(pauseChan))
+				}
+				return nil
+			},
+		})
+
+		if err != nil {
+			t.Errorf("listen = %v, want nil", err)
 		}
 	})
 }
@@ -260,14 +404,14 @@ func TestListenerListenFrames(t *testing.T) {
 
 	// The pause is checked before the read, so a Listener paused between frames
 	// never blocks on one more.
-	t.Run("pauseChan closed", func(t *testing.T) {
+	t.Run("a nil pause", func(t *testing.T) {
 		conn := &fakeListenerConn{
 			lockRead: func() { t.Error("read after being paused") },
 		}
 		listener := &Listener{configLocker: &sync.Mutex{}, conn: conn}
 
 		pauseChan := make(chan error, 1)
-		close(pauseChan)
+		pauseChan <- nil // PauseListen(nil)
 
 		if err := listener.listenFrames(pauseChan, workingDI()); err != nil {
 			t.Errorf("err = %v, want nil", err)
@@ -287,7 +431,6 @@ func TestListenerListenFrames(t *testing.T) {
 		conn := &fakeListenerConn{
 			getNextFrameHeader: func() (*Frame, error) {
 				pauseChan <- pauseErr // PauseListen, mirrored
-				close(pauseChan)
 				return nil, readErr
 			},
 		}
@@ -303,6 +446,31 @@ func TestListenerListenFrames(t *testing.T) {
 		}
 	})
 
+	// Closing the connection after PauseListen can fail SetReadDeadline before
+	// the read starts. The pause is joined there too, so its reason is kept.
+	t.Run("a pause joins the SetReadDeadline error", func(t *testing.T) {
+		deadlineErr := errors.New("use of closed network connection")
+		pauseErr := errors.New("shutting down")
+		pauseChan := make(chan error, 1)
+		conn := &fakeListenerConn{
+			setReadDeadline: func(time.Time) error {
+				pauseChan <- pauseErr // PauseListen, mirrored
+				return deadlineErr
+			},
+			lockRead: func() { t.Error("read after SetReadDeadline failed") },
+		}
+		listener := &Listener{configLocker: &sync.Mutex{}, conn: conn}
+
+		err := listener.listenFrames(pauseChan, workingDI())
+
+		if !errors.Is(err, pauseErr) {
+			t.Errorf("err = %v, want the pause reason in it", err)
+		}
+		if !errors.Is(err, deadlineErr) {
+			t.Errorf("err = %v, want the SetReadDeadline error in it too", err)
+		}
+	})
+
 	// A frame validateFrameHeader refused is what Listen reports: a pause cannot
 	// make it conforming, so the two are never joined.
 	t.Run("a frame validateFrameHeader refused is not joined with a pause", func(t *testing.T) {
@@ -311,7 +479,6 @@ func TestListenerListenFrames(t *testing.T) {
 		conn := &fakeListenerConn{
 			getNextFrameHeader: func() (*Frame, error) {
 				pauseChan <- pauseErr // PauseListen, mirrored
-				close(pauseChan)
 				return &Frame{Opcode: OpcodeText}, nil
 			},
 		}
@@ -336,7 +503,7 @@ func TestListenerListenFrames(t *testing.T) {
 		pauseChan := make(chan error, 1)
 		conn := &fakeListenerConn{
 			getNextFrameHeader: func() (*Frame, error) {
-				close(pauseChan) // PauseListen(nil)
+				pauseChan <- nil // PauseListen(nil)
 				return nil, readErr
 			},
 		}
@@ -358,7 +525,6 @@ func TestListenerListenFrames(t *testing.T) {
 
 		pauseChan := make(chan error, 1)
 		pauseChan <- want
-		close(pauseChan)
 
 		if err := listener.listenFrames(pauseChan, workingDI()); !errors.Is(err, want) {
 			t.Errorf("err = %v, want %v", err, want)
@@ -502,41 +668,92 @@ func TestListenerListenFrames(t *testing.T) {
 		}
 	})
 
+	// The deadline is set before each frame: now plus FrameReadTimeout, or the
+	// zero time when it is 0. The zero time clears the last deadline, so one an
+	// earlier FrameReadTimeout set is not left on the connection.
 	t.Run("FrameReadTimeout", func(t *testing.T) {
 		fixed := time.Unix(1000, 0)
-		var deadlines []time.Time
-		conn := &fakeListenerConn{
-			setReadDeadline:    func(deadline time.Time) error { deadlines = append(deadlines, deadline); return nil },
-			getNextFrameHeader: func() (*Frame, error) { return nil, drained },
+		tests := []struct {
+			name             string
+			frameReadTimeout time.Duration
+			want             time.Time
+		}{
+			{
+				name:             "30 seconds",
+				frameReadTimeout: 30 * time.Second,
+				want:             fixed.Add(30 * time.Second),
+			},
+			{
+				name:             "0",
+				frameReadTimeout: 0,
+				want:             time.Time{},
+			},
 		}
-		listener := &Listener{configLocker: &sync.Mutex{}, conn: conn}
-		listener.config = ListenerConfig{FrameReadTimeout: 30 * time.Second}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				var deadlines []time.Time
+				conn := &fakeListenerConn{
+					setReadDeadline: func(deadline time.Time) error {
+						deadlines = append(deadlines, deadline)
+						return nil
+					},
+					getNextFrameHeader: func() (*Frame, error) { return nil, drained },
+				}
+				listener := &Listener{configLocker: &sync.Mutex{}, conn: conn}
+				listener.config = ListenerConfig{FrameReadTimeout: test.frameReadTimeout}
 
-		di := workingDI()
-		di.timeNow = func() time.Time { return fixed }
+				di := workingDI()
+				di.timeNow = func() time.Time { return fixed }
 
-		listener.listenFrames(make(chan error, 1), di)
-		if len(deadlines) != 1 {
-			t.Fatalf("SetReadDeadline called %d times, want 1", len(deadlines))
-		}
-		if want := fixed.Add(30 * time.Second); !deadlines[0].Equal(want) {
-			t.Errorf("deadline = %v, want %v", deadlines[0], want)
+				listener.listenFrames(make(chan error, 1), di)
+				if len(deadlines) != 1 {
+					t.Fatalf("SetReadDeadline called %d times, want 1", len(deadlines))
+				}
+				if !deadlines[0].Equal(test.want) {
+					t.Errorf("deadline = %v, want %v", deadlines[0], test.want)
+				}
+			})
 		}
 	})
 
-	// 0 means no timeout, and arming one anyway would clobber a deadline the
-	// caller set on the conn themselves.
-	t.Run("no FrameReadTimeout", func(t *testing.T) {
+	// The timeout is read before each frame, so a change from a hook lands on
+	// the next frame. A change to 0 clears the deadline the 30s timeout set, so
+	// none is left on the connection.
+	t.Run("FrameReadTimeout changed to 0 mid run", func(t *testing.T) {
+		fixed := time.Unix(1000, 0)
+		var deadlines []time.Time
+		headerReads := 0
 		conn := &fakeListenerConn{
-			setReadDeadline: func(time.Time) error {
-				t.Error("SetReadDeadline called with no FrameReadTimeout")
+			setReadDeadline: func(deadline time.Time) error {
+				deadlines = append(deadlines, deadline)
 				return nil
 			},
-			getNextFrameHeader: func() (*Frame, error) { return nil, drained },
+			getNextFrameHeader: func() (*Frame, error) {
+				headerReads++
+				if headerReads > 1 { // one frame, then the stream ends
+					return nil, drained
+				}
+				return &Frame{Opcode: OpcodeText, FIN: true}, nil
+			},
+			readFramePayload: func(*Frame) error { return nil },
 		}
 		listener := &Listener{configLocker: &sync.Mutex{}, conn: conn}
+		listener.config = ListenerConfig{
+			FrameReadTimeout: 30 * time.Second,
+			Text: func(DataFrames) {
+				listener.SetConfig(ListenerConfig{}) // FrameReadTimeout back to 0
+			},
+		}
 
-		listener.listenFrames(make(chan error, 1), workingDI())
+		di := workingDI()
+		di.timeNow = func() time.Time { return fixed }
+		di.routeFrame = listener.routeFrame // the real routing, so the Text hook runs
+
+		listener.listenFrames(make(chan error, 1), di)
+		want := []time.Time{fixed.Add(30 * time.Second), {}}
+		if !slices.EqualFunc(deadlines, want, time.Time.Equal) {
+			t.Errorf("deadlines = %v, want %v", deadlines, want)
+		}
 	})
 
 	// Every step can end the run, and the error has to arrive unchanged.
@@ -572,7 +789,6 @@ func TestListenerListenFrames(t *testing.T) {
 				testCase.setup(conn, &di)
 
 				listener := &Listener{configLocker: &sync.Mutex{}, conn: conn}
-				listener.config = ListenerConfig{FrameReadTimeout: time.Second}
 
 				if err := listener.listenFrames(make(chan error, 1), di); !errors.Is(err, want) {
 					t.Errorf("err = %v, want %v", err, want)
@@ -583,120 +799,92 @@ func TestListenerListenFrames(t *testing.T) {
 }
 
 /*
-pauseListen is what releases a claim, so a missed Unlock deadlocks the next
-caller and a missed clear leaves the Listener claimed forever. Neither shows up
-as a wrong answer, which is what the recorded lock steps are for.
+PauseListen waits only for listen's short hold of pauseLocker, never for the
+loop. So a hook can call it while Listen runs. pauseChan has room for one
+pause: the first.
 */
 func TestListenerPauseListen(t *testing.T) {
-	t.Run("hands over the error, closes and clears pauseChan", func(t *testing.T) {
+	// The send happens under pauseLocker, so it cannot land between listen's
+	// TryLock and its drop of the waiting pause.
+	t.Run("leaves the error waiting", func(t *testing.T) {
 		want := errors.New("shutting down")
-		pauseChan := make(chan error, 1)
 		var steps []string
-		l := &Listener{configLocker: &sync.Mutex{}, pauseChan: pauseChan}
-		l.listenLocker = fakeFuncLocker{
-			lock:   func() { steps = append(steps, "listen lock") },
-			unlock: func() { steps = append(steps, fmt.Sprintf("listen unlock claimed=%v", l.pauseChan != nil)) },
+		l := &Listener{pauseChan: make(chan error, 1)}
+		l.pauseLocker = fakeFuncLocker{
+			lock: func() {
+				step := fmt.Sprintf("pause lock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+			},
+			unlock: func() {
+				step := fmt.Sprintf("pause unlock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+			},
 		}
 
-		var closed []chan error
-		l.pauseListen(want, pauseListenDI{
-			closeChan: func(c chan error) {
-				steps = append(steps, "close")
-				closed = append(closed, c)
-			},
-		})
+		l.PauseListen(want)
 
-		// The send comes before the close, so a run still parked in a read finds
-		// the error waiting rather than only a closed channel.
+		// Empty at Lock, one waiting at Unlock: the send happens while
+		// pauseLocker is held.
+		want_steps := []string{"pause lock, 0 pause(s) waiting", "pause unlock, 1 pause(s) waiting"}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
+		}
 		select {
-		case got := <-pauseChan:
+		case got := <-l.pauseChan:
 			if !errors.Is(got, want) {
-				t.Errorf("the run was handed %v, want %v", got, want)
+				t.Errorf("pauseChan holds %v, want %v", got, want)
 			}
 		default:
-			t.Error("nothing was handed to the run")
-		}
-		if len(closed) != 1 || closed[0] != pauseChan {
-			t.Errorf("closeChan called %d time(s) with the wrong channel", len(closed))
-		}
-		// Clearing is what releases the claim; leaving it set would make every
-		// later Listen return ErrListenerIsListening.
-		if l.pauseChan != nil {
-			t.Error("pauseChan was not cleared")
-		}
-		// The close and the release both happen before the unlock.
-		if want := []string{"listen lock", "close", "listen unlock claimed=false"}; !slices.Equal(steps, want) {
-			t.Errorf("steps %q, want %q", steps, want)
+			t.Error("nothing is waiting in pauseChan")
 		}
 	})
 
-	// nil is a stop with nothing to report, so the run reads the closed channel
-	// and returns nil — sending would leave a value that says the same thing.
-	t.Run("nil error sends nothing", func(t *testing.T) {
-		pauseChan := make(chan error, 1)
-		l := &Listener{
-			configLocker: &sync.Mutex{},
-			pauseChan:    pauseChan,
-			listenLocker: fakeFuncLocker{lock: func() {}, unlock: func() {}},
-		}
+	// PauseListen(nil) stops with nothing to report, so nil is what waits.
+	t.Run("nil", func(t *testing.T) {
+		l := &Listener{pauseChan: make(chan error, 1), pauseLocker: &sync.Mutex{}}
 
-		l.pauseListen(nil, pauseListenDI{closeChan: func(chan error) {}})
+		l.PauseListen(nil)
 
-		if len(pauseChan) != 0 {
-			t.Errorf("%d value(s) waiting, want none", len(pauseChan))
-		}
-	})
-
-	// Closing an already closed channel panics, so a nil pauseChan has to be a
-	// no-op — listen defers this on every path out, including ones where
-	// PauseListen already ran.
-	t.Run("nil pauseChan", func(t *testing.T) {
-		var steps []string
-		l := &Listener{configLocker: &sync.Mutex{}}
-		l.listenLocker = fakeFuncLocker{
-			lock:   func() { steps = append(steps, "listen lock") },
-			unlock: func() { steps = append(steps, fmt.Sprintf("listen unlock claimed=%v", l.pauseChan != nil)) },
-		}
-
-		closes := 0
-		l.pauseListen(errors.New("dropped"), pauseListenDI{
-			closeChan: func(chan error) { closes++ },
-		})
-
-		if l.pauseChan != nil {
-			t.Error("pauseChan should still be nil")
-		}
-		if closes != 0 {
-			t.Errorf("closeChan called %d time(s) with nothing to close", closes)
-		}
-		if want := []string{"listen lock", "listen unlock claimed=false"}; !slices.Equal(steps, want) {
-			t.Errorf("steps %q, want %q — the no-op path must give the lock back", steps, want)
+		select {
+		case got := <-l.pauseChan:
+			if got != nil {
+				t.Errorf("pauseChan holds %v, want nil", got)
+			}
+		default:
+			t.Error("nothing is waiting in pauseChan")
 		}
 	})
 
-	// Whoever pauses first is what the run returns. The second finds the claim
-	// released, so its error goes nowhere rather than replacing the first.
+	// Listen returns the error of the first PauseListen. The second finds
+	// pauseChan full, returns at once, and its error is dropped.
 	t.Run("twice", func(t *testing.T) {
 		first := errors.New("first")
-		pauseChan := make(chan error, 1)
-		l := &Listener{
-			configLocker: &sync.Mutex{},
-			pauseChan:    pauseChan,
-			listenLocker: fakeFuncLocker{lock: func() {}, unlock: func() {}},
-		}
-		closes := 0
-		di := pauseListenDI{
-			closeChan: func(c chan error) { closes++; close(c) },
-		}
+		l := &Listener{pauseChan: make(chan error, 1), pauseLocker: &sync.Mutex{}}
+		l.PauseListen(first)
 
-		l.pauseListen(first, di)
-		l.pauseListen(errors.New("second"), di) // a real second close would panic
-
-		if closes != 1 {
-			t.Errorf("closeChan called %d time(s), want 1", closes)
+		var steps []string
+		l.pauseLocker = fakeFuncLocker{
+			lock: func() {
+				step := fmt.Sprintf("pause lock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+			},
+			unlock: func() {
+				step := fmt.Sprintf("pause unlock, %d pause(s) waiting", len(l.pauseChan))
+				steps = append(steps, step)
+			},
 		}
-		if got := <-pauseChan; !errors.Is(got, first) {
-			t.Errorf("the run was handed %v, want the first pauser's error", got)
+		l.PauseListen(errors.New("second")) // a blocking send would hang here
+
+		// The dropped pause still gives pauseLocker back.
+		want_steps := []string{"pause lock, 1 pause(s) waiting", "pause unlock, 1 pause(s) waiting"}
+		if !slices.Equal(steps, want_steps) {
+			t.Errorf("steps %q, want %q", steps, want_steps)
+		}
+		if len(l.pauseChan) != 1 {
+			t.Fatalf("%d pause(s) waiting, want 1", len(l.pauseChan))
+		}
+		if got := <-l.pauseChan; !errors.Is(got, first) {
+			t.Errorf("pauseChan holds %v, want the first PauseListen's error", got)
 		}
 	})
 }
