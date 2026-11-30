@@ -68,15 +68,18 @@ func (conn *fakeConn) SetDeadline(t time.Time) error      { return nil }
 func (conn *fakeConn) SetReadDeadline(t time.Time) error  { return nil }
 func (conn *fakeConn) SetWriteDeadline(t time.Time) error { return nil }
 
-// fakeFuncLocker runs lock and unlock, so a test can record when each happens
-// against the other steps. Set both.
+// fakeFuncLocker runs lock, unlock and tryLock, so a test can record each call
+// in the same steps as the code's other calls. Set the ones the code under
+// test calls.
 type fakeFuncLocker struct {
-	lock   func()
-	unlock func()
+	lock    func()
+	unlock  func()
+	tryLock func() bool
 }
 
-func (locker fakeFuncLocker) Lock()   { locker.lock() }
-func (locker fakeFuncLocker) Unlock() { locker.unlock() }
+func (locker fakeFuncLocker) Lock()         { locker.lock() }
+func (locker fakeFuncLocker) Unlock()       { locker.unlock() }
+func (locker fakeFuncLocker) TryLock() bool { return locker.tryLock() }
 
 // fakeFuncReadCloser runs its funcs, so a test can record each call. It is an
 // io.ReadCloser. Set the ones the code under test calls.

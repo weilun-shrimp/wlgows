@@ -49,8 +49,8 @@ type Listener struct {
 	// received. A continuation arriving after a restart still finds its message
 	// open.
 	//
-	// Never nil once Listen has started, so nothing has to allocate it on the
-	// way in. A Data hook leaves it empty — that hook takes each frame, so
+	// Never nil: NewListener sets it, so nothing has to allocate it on the way
+	// in. A Data hook leaves it empty — that hook takes each frame, so
 	// nothing is ever appended.
 	currentDataFrames DataFrames
 	// Counted as frames arrive rather than read back off currentDataFrames, so
@@ -66,19 +66,30 @@ type Listener struct {
 	// 6): its continuations carry RSV1 clear.
 	currentDataFramesDeflated bool
 
-	// Guards pauseChan, so Listen and PauseListen can be called from different
-	// goroutines without two loops starting on one connection or a closed
-	// channel being closed twice. The configuration has its own lock: it is
-	// replaceable while a loop runs, and a claim is not.
+	// Held until Listen returns, so a second Listen is refused until then. Only
+	// Listen takes it.
+	//
+	// Only TryLock and Unlock: a second Listen must be refused at once, never
+	// made to wait.
 	//
 	// An interface rather than a sync.Mutex so a test can substitute one and see
-	// the ordering. That is also why NewListener exists: a nil Locker panics on
-	// the first Lock, so the zero Listener is not usable.
-	listenLocker sync.Locker
-	// Buffered by one and carrying whatever PauseListen was given, so the run
-	// returns the pauser's error rather than only the fact of a pause. Cleared
-	// on release, which is what says nothing is running.
+	// the ordering. That is also why NewListener exists: a nil locker panics on
+	// the first Lock or TryLock, so the zero Listener is not usable.
+	listenLocker interface {
+		TryLock() bool
+		Unlock()
+	}
+	// Made once by NewListener, never closed and never replaced. It has room
+	// for one pause: the first. Listen returns the err given by that
+	// PauseListen call. Before its loop starts, Listen drops any pause that is
+	// still waiting.
 	pauseChan chan error
+	// Held while Listen takes listenLocker and drops the waiting pause, and
+	// while PauseListen sends. This way, a PauseListen cannot land between
+	// Listen's TryLock and its drop of the waiting pause, where it would be
+	// dropped. It is never held while the loop runs, so a hook can still call
+	// PauseListen.
+	pauseLocker sync.Locker
 }
 
 // ListenerConn is what a Listener reads from: an already handshaken *Conn
@@ -97,8 +108,8 @@ type ListenerConn interface {
 
 	// SetReadDeadline sets the deadline for future Read calls and any
 	// currently-blocked Read call. A zero value for t means Read will not time
-	// out. Same as net.Conn.SetReadDeadline, and only called when
-	// Listener.FrameReadTimeout is set.
+	// out. Same as net.Conn.SetReadDeadline. Called before every frame: with
+	// now plus FrameReadTimeout, or with the zero time when it is 0.
 	SetReadDeadline(t time.Time) error
 }
 
@@ -119,10 +130,10 @@ type NewListenerConfig struct {
 /*
 NewListener builds a Listener reading from conn.
 
-The zero value is not usable — the lockers would be nil and panic on the first
-Lock — so this is the only way to make one. The connection and the
-NewListenerConfig are settled here for good; the ListenerConfig is not, and
-SetConfig may replace it whenever, including while a loop runs.
+The zero value is not usable, so this is the only way to make one. The
+connection and the NewListenerConfig are settled here for good; the
+ListenerConfig is not, and SetConfig may replace it whenever, including while a
+loop runs.
 
 	listener := wlgows.NewListener(conn, wlgows.NewListenerConfig{
 		PeerIsClient:                  true,
@@ -144,6 +155,10 @@ func NewListener(conn ListenerConn, config NewListenerConfig) *Listener {
 		configLocker: &sync.Mutex{},
 
 		listenLocker: &sync.Mutex{},
+		pauseChan:    make(chan error, 1),
+		pauseLocker:  &sync.Mutex{},
+
+		currentDataFrames: DataFrames{},
 	}
 }
 
@@ -152,9 +167,10 @@ GetCurrentMsgOpcode is the type of the message in flight: OpcodeText or
 OpcodeBinary. OpcodeContinuation, which is 0, means none is open.
 
 It is for the Data hook, where a continuation frame does not carry the type and
-only text owes RFC 6455 5.6 a UTF-8 check. Call it from inside the hook: the
-read loop is parked there, so the answer is the type of the frame you were
-handed, FIN frame included.
+only text owes RFC 6455 5.6 a UTF-8 check. Call it from inside a hook, where
+the read loop is parked, or after Listen returns. Inside Data, the answer is
+the type of the frame you were handed, FIN frame included. Do not call it from
+another goroutine while Listen runs: that is a data race.
 */
 func (l *Listener) GetCurrentMsgOpcode() byte {
 	return l.currentDataFrameOpcode
@@ -165,7 +181,7 @@ IsCurrentMsgDeflated is whether the message in flight is deflated, from its
 first frame's RSV1 (RFC 7692 6). False when none is open.
 
 It is for the Data hook, where a continuation frame carries RSV1 clear. Call it
-from inside the hook, as GetCurrentMsgOpcode.
+where GetCurrentMsgOpcode may be called.
 */
 func (l *Listener) IsCurrentMsgDeflated() bool {
 	return l.currentDataFramesDeflated

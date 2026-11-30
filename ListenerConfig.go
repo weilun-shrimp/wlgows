@@ -8,9 +8,12 @@ handed over whole by SetConfig. What is fixed for its life is NewListenerConfig.
 SetConfig is called — one that refuses malformed frames and answers nothing.
 */
 type ListenerConfig struct {
-	// FrameReadTimeout is the time limit for reading one whole frame. 0 means
-	// no timeout. After a timeout the stream cannot be read again, so close the
-	// connection. To check that the peer is alive, use ping and pong instead.
+	// FrameReadTimeout is the time limit to wait for one frame and read all of
+	// it. The Listener sets the read deadline before each frame, which replaces
+	// any you set, and leaves the last one set when Listen returns. 0 means no
+	// limit: the deadline is cleared, and reads wait forever.
+	// After a timeout the stream cannot be read again, so close the connection.
+	// To check that the peer is alive, use ping and pong instead.
 	FrameReadTimeout time.Duration
 
 	// MaxDataFramesSize caps the bytes of one message's data frames,
@@ -43,7 +46,19 @@ type ListenerConfig struct {
 
 	// Data gets each data frame as it arrives, for messages too large to hold.
 	// When it is set, Text and Binary never run, and watching FIN and checking
-	// UTF-8 are yours. Set it between messages, not during one.
+	// UTF-8 are yours.
+	//
+	// Unlike the other items, Data cannot be turned on or off whenever you like.
+	// Do not turn it on or off in the middle of a message. Inside Data, turn it
+	// off only on the frame where FIN is true. Inside Text or Binary, turn it on
+	// or off at any time.
+	// Inside another hook, or after Listen returns, only while
+	// GetCurrentMsgOpcode is 0. Otherwise a hook gets only part of the message,
+	// and Listen can fail with a protocol error such as ErrInvalidUTF8, though
+	// the peer did nothing wrong.
+	//
+	// Do not turn it on or off from another goroutine while Listen runs: from
+	// there you cannot tell whether a message is open.
 	Data func(data_frame *Frame)
 
 	Text    func(text_frames DataFrames)   // A whole text message, already checked as valid UTF-8 (5.6, 8.1).
@@ -82,7 +97,8 @@ SetConfig replaces the whole configuration, under configLocker and by copy.
 Callable whenever — before Listen, between two runs, or from a hook inside the
 read loop. Nothing is refused: the lock makes the write safe against a running
 loop, and the copy means the frame in flight finishes on the values it read, so
-a change lands on the next frame rather than halfway through this one.
+a change lands on the next frame rather than halfway through this one. Data is
+the one exception: turning it on or off has rules. See its doc.
 
 All of it, every time. What you do not set is set to its zero value, which is
 why changing one thing is a GetConfig away:

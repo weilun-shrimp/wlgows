@@ -39,8 +39,8 @@ defer netConn.Close()
 - **URL** 用 `ws://` 或 `wss://`。`http://` 與 `https://` 分別和 `ws://`、`wss://`
   效果相同。沒有 port 時，`ws://` 連 80，`wss://` 連 443（RFC 6455 3）。
 - **context** 會限制 TCP 連線，以及 `wss://` 的 TLS handshake 所花的時間。
-  `DialContext` 回傳後它就不再有作用。要限制 WebSocket handshake 與 frame 的時間，
-  請用 `netConn.SetDeadline`。
+  `DialContext` 回傳後它就不再有作用。要限制 WebSocket handshake 的時間，請用
+  `netConn.SetDeadline`。
 - **dialer** 用來設定 `Timeout`、`KeepAlive` 等選項。`nil` 表示使用預設的 dialer。
 
 `Dial(url, tlsConfig)` 是較短的寫法：等同於用 `context.Background()` 與預設 dialer

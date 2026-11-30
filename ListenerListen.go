@@ -12,8 +12,7 @@ frame breaks a rule, or PauseListen is called.
 A pause returns whatever it was given, so nil means someone ended the run and
 had nothing to report, and anything else is theirs rather than the protocol's —
 a shutdown signal, a deadline your own timer kept, a rule this package does not
-know about. Read errors and protocol errors come back the same way they always
-did.
+know about.
 
 A pause and a failed read are often one event — closing the connection is what
 wakes the read — so those two come back joined, and errors.Is finds either. A nil
@@ -24,10 +23,14 @@ Every return leaves the connection open — see the type comment. A returned err
 is a reason to close, never a sign that Listen already did.
 
 Calling it again after a pause resumes where it left off: a fragmented message
-half assembled when you paused is still open, so the configuration may be
-replaced in between without losing frames. SetConfig does not need the pause —
-it is safe under a running loop — but a pause is what makes the change land on
-a message boundary rather than between two of its frames.
+half assembled when you paused is still open. Resume only when Listen returned
+exactly the error you paused with (==): a pause joined with a read error may
+have stopped in the middle of a frame. Pause with a non-nil error of your own:
+RFC6455CloseHook pauses with nil.
+
+After PauseListen, Listen might not return at once: it can still be waiting in
+its read for the next frame. Until it returns, another Listen gets
+ErrListenerIsListening.
 */
 func (l *Listener) Listen() error {
 	framesDI := listenFramesDI{
@@ -36,63 +39,48 @@ func (l *Listener) Listen() error {
 		routeFrame:          l.routeFrame,
 	}
 	return l.listen(listenDI{
-		claimListen: l.claimListen,
-		pauseListen: l.PauseListen,
 		listenFrames: func(pauseChan <-chan error) error {
 			return l.listenFrames(pauseChan, framesDI)
 		},
 	})
 }
 
-// listenDI is the two halves listen puts together, so a test can watch it claim
-// before it loops and release however the loop ends.
+// listenDI holds the loop, so a test can put a fake loop in its place and
+// check what listen does before and after it. The locks are not here: they are
+// on the Listener, and a test substitutes them there.
 type listenDI struct {
-	claimListen  func() (chan error, error)
-	pauseListen  func(err error)
 	listenFrames func(pauseChan <-chan error) error
 }
 
-func (l *Listener) listen(di listenDI) error {
-	pauseChan, err := di.claimListen()
-	if err != nil {
-		return err
-	}
-	// Nothing to report from here: a run ending on its own carries its reason
-	// back as listenFrames' return, and one ending on a pause has already had
-	// the claim released by the pauser.
-	defer di.pauseListen(nil)
-	return di.listenFrames(pauseChan)
-}
-
 /*
-claimListen takes the Listener for one run and hands back the channel that run
-watches.
+listen holds listenLocker until the loop returns.
 
 Two loops on one connection would each take an arbitrary subset of the frames,
-so the second is refused. pauseChan doubles as the flag saying one is already
-running.
+so a second Listen is refused.
 */
-func (l *Listener) claimListen() (chan error, error) {
-	l.listenLocker.Lock()
+func (l *Listener) listen(di listenDI) error {
+	l.pauseLocker.Lock()
+	if !l.listenLocker.TryLock() {
+		l.pauseLocker.Unlock()
+		return ErrListenerIsListening
+	}
+	// The waiting pause was sent before this Listen took pauseLocker, so it is
+	// not for this Listen. Dropping it keeps PauseListen's promise: when
+	// nothing is listening, it does nothing.
+	select {
+	case <-l.pauseChan:
+	default:
+	}
+	// Not deferred: held for the whole loop, it would block every PauseListen.
+	l.pauseLocker.Unlock()
 	defer l.listenLocker.Unlock()
 
-	if l.pauseChan != nil {
-		return nil, ErrListenerIsListening
-	}
-	// Nil when NewListener was given a nil conn, or the Listener was built by
-	// hand. Reading from it would panic on the first frame.
+	// Nil when NewListener was given a nil conn. Reading from it would panic on
+	// the first frame.
 	if l.conn == nil {
-		return nil, ErrListenerConnIsNil
+		return ErrListenerConnIsNil
 	}
-	l.pauseChan = make(chan error, 1) // one error, from whoever pauses first
-
-	// The zero value is a nil slice, which appends and reads as empty just the
-	// same — this only makes "never nil" true literally, so the rest never has
-	// to ask. A restart leaves an open message alone.
-	if l.currentDataFrames == nil {
-		l.currentDataFrames = DataFrames{}
-	}
-	return l.pauseChan, nil
+	return di.listenFrames(l.pauseChan)
 }
 
 // listenFramesDI is every step the loop takes on a frame. The conn is not here
@@ -111,9 +99,6 @@ pause arrives.
 The pause is only noticed between frames, since the rest of the time this is
 parked inside the read. A frame already read is routed first —
 the loop finishes what it started, and only then sees the pause.
-
-A read that failed is the one place the two compete, and there they are joined:
-the caller's reason and the socket's, both reachable with errors.Is.
 */
 func (l *Listener) listenFrames(pauseChan <-chan error, di listenFramesDI) error {
 	for {
@@ -127,10 +112,15 @@ func (l *Listener) listenFrames(pauseChan <-chan error, di listenFramesDI) error
 		// timeout set mid run land on the next frame instead of the next Listen.
 		frameReadTimeout := l.GetConfig().FrameReadTimeout
 
+		// Set before every frame. With 0, the zero time clears the last
+		// deadline, so none is left over from an earlier timeout.
+		deadline := time.Time{}
 		if frameReadTimeout > 0 {
-			if err := l.conn.SetReadDeadline(di.timeNow().Add(frameReadTimeout)); err != nil {
-				return err
-			}
+			deadline = di.timeNow().Add(frameReadTimeout)
+		}
+		if err := l.conn.SetReadDeadline(deadline); err != nil {
+			// Fails on a closed connection too, so a pause may be waiting.
+			return joinWaitingPause(pauseChan, err)
 		}
 
 		// One read lock for the whole frame, released before routing so no hook
@@ -147,17 +137,7 @@ func (l *Listener) listenFrames(pauseChan <-chan error, di listenFramesDI) error
 		}
 		l.conn.UnlockRead()
 		if err != nil {
-			select {
-			case pauseErr := <-pauseChan:
-				// A pause and the read error it caused are usually one event:
-				// closing the connection is what woke the read. Joining them
-				// keeps the caller's reason without hiding what the socket did,
-				// and errors.Is finds either. A nil pause leaves just the read
-				// error, since Join drops nils.
-				return errors.Join(pauseErr, err)
-			default:
-			}
-			return err
+			return joinWaitingPause(pauseChan, err)
 		}
 		if err := di.routeFrame(f); err != nil {
 			return err
@@ -166,61 +146,50 @@ func (l *Listener) listenFrames(pauseChan <-chan error, di listenFramesDI) error
 }
 
 /*
-PauseListen ends the read loop, and Listen returns err. Pass nil to stop without
-reporting anything. Safe from another goroutine, and safe to call when nothing
-is listening, where it does nothing at all — including with the error.
+joinWaitingPause returns err joined with the pause waiting in pauseChan, or err
+alone when none is waiting.
 
-Whoever pauses first is what Listen returns. A second pause finds the claim
-already released and is dropped, error and all, rather than overwriting the
-reason the run actually ended.
-
-err may not come back alone. Closing the connection is what wakes a parked read,
-so a pause and the read error it caused are often one event, and Listen returns
-them joined — errors.Is finds either. A frame validateFrameHeader refused is not
-joined: it is what Listen reports, since a pause cannot make it conforming.
-
-The pause is only noticed between frames, because the loop spends its time
-parked inside the read. On a silent peer this returns at once while the read
-stays blocked; closing the connection is the only thing that unblocks it, and
-that is yours to do.
+A pause and the read error it caused are usually one event: closing the
+connection is what woke the read. Joining them keeps the caller's reason
+without hiding what the socket did, and errors.Is finds either. A nil pause
+leaves just err, since Join drops nils.
 */
-func (l *Listener) PauseListen(err error) {
-	l.pauseListen(err, pauseListenDI{
-		closeChan: func(pauseChan chan error) { close(pauseChan) },
-	})
-}
-
-// pauseListenDI is what pausing reaches outside itself — the lock is no longer
-// part of it, since listenLocker is on the Listener and a test substitutes it
-// there.
-type pauseListenDI struct {
-	// close is a builtin, so it cannot be a field value on its own — this wraps
-	// it. Substituting it is how a test sees the close happen without the
-	// channel being closed for real.
-	closeChan func(pauseChan chan error)
+func joinWaitingPause(pauseChan <-chan error, err error) error {
+	select {
+	case pauseErr := <-pauseChan:
+		return errors.Join(pauseErr, err)
+	default:
+		return err
+	}
 }
 
 /*
-pauseListen hands err to the run, closes the channel it is watching, and clears
-it.
+PauseListen ends the read loop, and Listen returns err. Pass nil to stop without
+reporting anything. Safe from another goroutine, and safe to call when nothing
+is listening, where it does nothing, and err is dropped.
 
-The send comes first and cannot block: the channel holds one error and the loop
-may still be parked in a read, so a value waiting there is what it finds when it
-next looks. Closing after that ends a run that was never given one.
+Listen returns the error of the first PauseListen its loop sees. A later
+PauseListen is dropped with its error, so it cannot replace the first.
 
-Clearing is what releases the claim, so nil means nothing is running and a
-second call has nothing to do — closing an already closed channel would panic.
+err may not come back alone. Closing the connection is what wakes a parked read,
+so a pause and the read error it caused are often one event, and Listen returns
+them joined — errors.Is finds either. Call PauseListen before you close the
+connection, or the read error may come back alone. A frame that breaks a rule is
+not joined: it is what Listen reports, since a pause cannot make it conforming.
+
+The pause is only noticed between frames, because the loop spends its time
+parked inside the read. On a silent peer this returns at once while the read
+stays blocked until a frame arrives, FrameReadTimeout runs out, or you close
+the connection.
 */
-func (l *Listener) pauseListen(err error, di pauseListenDI) {
-	l.listenLocker.Lock()
-	defer l.listenLocker.Unlock()
+func (l *Listener) PauseListen(err error) {
+	l.pauseLocker.Lock()
+	defer l.pauseLocker.Unlock()
 
-	if l.pauseChan == nil {
-		return
+	// The send never blocks: when a pause is already waiting, this one is
+	// dropped.
+	select {
+	case l.pauseChan <- err:
+	default:
 	}
-	if err != nil {
-		l.pauseChan <- err // buffered by one, and this is the only sender
-	}
-	di.closeChan(l.pauseChan)
-	l.pauseChan = nil
 }
